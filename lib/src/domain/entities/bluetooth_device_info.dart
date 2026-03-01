@@ -10,7 +10,7 @@ class BluetoothDeviceInfo {
   });
 
   String get roomCode {
-    // Extract room code from device name (e.g., "ChatApp-5599" -> "5599")
+    // Extract room code from device name (e.g., "Nucatch-5599" -> "5599")
     if (name.contains('-')) {
       return name.split('-').last;
     }

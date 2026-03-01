@@ -15,7 +15,6 @@ class BluetoothConstants {
   static const Duration connectionTimeout = Duration(seconds: 15);
 
   // Device identification
-  static const String deviceNamePrefix = 'ChatApp';
   static const int roomCodeLength = 4;
 
   // User display name for connection

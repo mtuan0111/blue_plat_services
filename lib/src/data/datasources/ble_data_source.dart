@@ -285,7 +285,7 @@ class BleDataSource {
               if (roomCode != null) {
                 final deviceInfo = BluetoothDeviceInfo(
                   id: device.id,
-                  name: '${BluetoothConstants.deviceNamePrefix}-$roomCode',
+                  name: '$appPrefix-$roomCode',
                   rssi: device.rssi,
                 );
 
@@ -318,7 +318,7 @@ class BleDataSource {
     // First, try to extract from device name (ble_peripheral uses this format: "<appPrefix>-XXXX")
     if (device.name.isNotEmpty) {
       try {
-        // Expected format: "nucatch-7007" or "chatapp-7007" based on appPrefix
+        // Expected format: "nucatch-7007" or "Nucatch-7007" based on appPrefix
         final expectedPrefix = '$appPrefix-';
         if (device.name.startsWith(expectedPrefix)) {
           final roomCode = device.name.substring(expectedPrefix.length);
