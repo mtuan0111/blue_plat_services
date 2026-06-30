@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
-import 'package:ble_peripheral/ble_peripheral.dart';
+import 'package:universal_ble/universal_ble.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../domain/entities/bluetooth_device_info.dart';
 import '../../core/constants/bluetooth_constants.dart';
@@ -28,6 +28,7 @@ class BleDataSource {
   StreamSubscription? _scanSubscription;
   StreamSubscription? _connectionSubscription;
   StreamSubscription? _characteristicSubscription;
+  StreamSubscription? _peripheralSubscription;
 
   // Stream controllers
   final StreamController<Map<String, dynamic>> _dataController =
@@ -163,8 +164,8 @@ class BleDataSource {
       // Stop any existing advertising session first
       try {
         debugPrint('📡 BLE: Stopping any existing advertising...');
-        await BlePeripheral.stopAdvertising();
-        await BlePeripheral.clearServices();
+        await UniversalBlePeripheral.stopAdvertising();
+        await UniversalBlePeripheral.clearServices();
         debugPrint('✅ BLE: Cleared previous advertising session');
       } catch (e) {
         debugPrint('⚠️ BLE: No previous session to clear: $e');
@@ -172,35 +173,38 @@ class BleDataSource {
 
       // Initialize BLE Peripheral
       debugPrint('📡 BLE: Initializing BLE Peripheral...');
-      await BlePeripheral.initialize();
+      final caps = await UniversalBlePeripheral.getCapabilities();
+      if (!caps.supportsPeripheralMode) {
+        throw Exception('Peripheral mode not supported on this device');
+      }
 
       // Add GATT service with characteristics
       debugPrint('📡 BLE: Adding GATT service...');
-      await BlePeripheral.addService(
-        BleService(
+      await UniversalBlePeripheral.addService(
+        BlePeripheralService(
           uuid: chatServiceUuid,
           primary: true,
           characteristics: [
             // Message characteristic (read, writeWithoutResponse, notify)
-            BleCharacteristic(
+            BlePeripheralCharacteristic(
               uuid: messageCharUuid,
               properties: [
-                CharacteristicProperties.read.index,
-                CharacteristicProperties.writeWithoutResponse.index,
-                CharacteristicProperties.notify.index,
+                CharacteristicProperty.read,
+                CharacteristicProperty.writeWithoutResponse,
+                CharacteristicProperty.notify,
               ],
               value: null,
               permissions: [
-                AttributePermissions.readable.index,
-                AttributePermissions.writeable.index,
+                PeripheralAttributePermission.readable,
+                PeripheralAttributePermission.writeable,
               ],
             ),
             // Room code characteristic (read only)
-            BleCharacteristic(
+            BlePeripheralCharacteristic(
               uuid: roomCodeCharUuid,
-              properties: [CharacteristicProperties.read.index],
-              value: utf8.encode(roomCode),
-              permissions: [AttributePermissions.readable.index],
+              properties: [CharacteristicProperty.read],
+              value: Uint8List.fromList(utf8.encode(roomCode)),
+              permissions: [PeripheralAttributePermission.readable],
             ),
           ],
         ),
@@ -209,8 +213,9 @@ class BleDataSource {
       // Set up callbacks for incoming connections and messages
       debugPrint('📡 BLE: Setting up callbacks...');
 
-      BlePeripheral.setWriteRequestCallback(_onWriteRequest);
-      BlePeripheral.setCharacteristicSubscriptionChangeCallback(
+      UniversalBlePeripheral.setWriteRequestHandlers(_onWriteRequest);
+      _peripheralSubscription?.cancel();
+      _peripheralSubscription = UniversalBlePeripheral.characteristicSubscriptionStream.listen(
         _onSubscriptionChange,
       );
 
@@ -223,7 +228,7 @@ class BleDataSource {
       debugPrint('📡 BLE: Starting advertising...');
       debugPrint('📡 BLE: Room Code to advertise: $roomCode');
       debugPrint('📡 BLE: Device Name to advertise: $appPrefix-$roomCode');
-      await BlePeripheral.startAdvertising(
+      await UniversalBlePeripheral.startAdvertising(
         services: [chatServiceUuid],
         localName: '$appPrefix-$roomCode',
       );
@@ -370,8 +375,9 @@ class BleDataSource {
   /// Stop advertising
   Future<void> stopAdvertising() async {
     try {
-      await BlePeripheral.stopAdvertising();
-      await BlePeripheral.clearServices();
+      await UniversalBlePeripheral.stopAdvertising();
+      await UniversalBlePeripheral.clearServices();
+      _peripheralSubscription?.cancel();
       _hostRoomCode = null;
       debugPrint('✅ BLE: Stopped advertising and cleared services');
     } catch (e) {
@@ -380,7 +386,7 @@ class BleDataSource {
   }
 
   /// Handle incoming write requests from guest (host side)
-  WriteRequestResult? _onWriteRequest(
+  PeripheralWriteRequestResult _onWriteRequest(
     String deviceId,
     String characteristicId,
     int offset,
@@ -394,7 +400,7 @@ class BleDataSource {
 
     if (value == null) {
       debugPrint('⚠️ BLE: Received null value');
-      return null;
+      return PeripheralWriteRequestResult();
     }
 
     if (characteristicId.toUpperCase() == messageCharUuid.toUpperCase()) {
@@ -465,31 +471,30 @@ class BleDataSource {
             );
           }
 
-          return null; // Success
+          return PeripheralWriteRequestResult(); // Success
         } catch (e) {
           debugPrint('❌ BLE: Error processing buffer: $e');
           // Clear buffer on error
           _writeRequestBuffer.remove(deviceId);
-          return WriteRequestResult(status: 1); // Error
+          return PeripheralWriteRequestResult(); // Error
         }
       } catch (e) {
         debugPrint('❌ BLE: Error processing write request: $e');
         // Clear buffer on error
         _writeRequestBuffer.remove(deviceId);
-        return WriteRequestResult(status: 1); // Error
+        return PeripheralWriteRequestResult(); // Error
       }
     }
 
-    return null; // Success for other characteristics
+    return PeripheralWriteRequestResult(); // Success for other characteristics
   }
 
   /// Handle guest subscription changes (connection established)
-  void _onSubscriptionChange(
-    String deviceId,
-    String characteristicId,
-    bool isSubscribed,
-    String? name,
-  ) {
+  void _onSubscriptionChange(BlePeripheralCharacteristicSubscriptionChanged event) {
+    String deviceId = event.deviceId;
+    String characteristicId = event.characteristicId;
+    bool isSubscribed = event.isSubscribed;
+    String? name = event.name;
     debugPrint('🔔 BLE: ========== SUBSCRIPTION CHANGE ==========');
     debugPrint('🔔 BLE: Device: $deviceId');
     debugPrint('🔔 BLE: Characteristic: $characteristicId');
@@ -640,13 +645,14 @@ class BleDataSource {
 
       // Discover services
       debugPrint('🔍 BLE: Starting service discovery...');
-      final services = await _ble.discoverServices(deviceId);
+      await _ble.discoverAllServices(deviceId);
+      final services = await _ble.getDiscoveredServices(deviceId);
       debugPrint('✅ BLE: Discovered ${services.length} services');
 
       // Log all discovered services for debugging
       debugPrint('📋 BLE: Discovered services:');
       for (final service in services) {
-        debugPrint('  - Service UUID: ${service.serviceId}');
+        debugPrint('  - Service UUID: ${service.id}');
       }
 
       // Find our chat service - use exact UUID match
@@ -658,7 +664,7 @@ class BleDataSource {
       final chatService = services.firstWhere((service) {
         if (Platform.isIOS) {
           // Compare UUIDs in uppercase to handle both short (fff0) and long (0000fff0-...) formats
-          final serviceUuidStr = service.serviceId.toString().toUpperCase();
+          final serviceUuidStr = service.id.toString().toUpperCase();
           final targetUuidStr = BluetoothConstants.chatServiceUuid
               .toUpperCase();
 
@@ -668,7 +674,7 @@ class BleDataSource {
               ) ||
               targetUuidStr.contains(serviceUuidStr.replaceAll('-', ''));
         } else {
-          final serviceUuid = service.serviceId.toString().toUpperCase();
+          final serviceUuid = service.id.toString().toUpperCase();
           debugPrint('  🔍 BLE: Checking service: $serviceUuid');
           // Exact match on the full UUID
           return serviceUuid == targetUuid;
@@ -679,12 +685,12 @@ class BleDataSource {
 
       // Subscribe to message characteristic for incoming messages
       debugPrint('📝 BLE: Creating QualifiedCharacteristic for subscription');
-      debugPrint('📝 BLE: Service ID: ${chatService.serviceId}');
+      debugPrint('📝 BLE: Service ID: ${chatService.id}');
       debugPrint('📝 BLE: Characteristic ID: $messageCharUuid');
       debugPrint('📝 BLE: Device ID: $deviceId');
 
       final messageCharacteristic = QualifiedCharacteristic(
-        serviceId: chatService.serviceId,
+        serviceId: chatService.id,
         characteristicId: Uuid.parse(messageCharUuid),
         deviceId: deviceId,
       );
@@ -945,10 +951,10 @@ class BleDataSource {
           '📤 BLE: Sending chunk ${i + 1}/$totalChunks (${chunk.length} bytes)',
         );
 
-        await BlePeripheral.updateCharacteristic(
+        await UniversalBlePeripheral.updateCharacteristicValue(
           characteristicId: messageCharUuid,
           value: Uint8List.fromList(chunk),
-          deviceId: _connectedDeviceId,
+          deviceId: _connectedDeviceId!,
         );
 
         // Small delay between chunks to ensure iOS receives them in order
