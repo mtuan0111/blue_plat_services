@@ -10,9 +10,14 @@ class BluetoothConstants {
 
   // BLE Configuration
   static const int maxMtuSize = 512;
-  static const int chunkSize = 480; // Leave room for headers
+  static const int chunkSize = 65536; // Disable application-level 0xFF chunking
   static const Duration scanDuration = Duration(seconds: 10);
   static const Duration connectionTimeout = Duration(seconds: 15);
+  // How often startDiscovery checks the discovered-room list for entries
+  // that have stopped advertising (host closed the room / moved out of
+  // range) and prunes them. The scan itself keeps running continuously —
+  // this only prunes; see BleDataSource._lastSeenAt.
+  static const Duration rescanInterval = Duration(seconds: 5);
 
   // Device identification
   static const int roomCodeLength = 4;

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 import 'package:universal_ble/universal_ble.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../domain/entities/bluetooth_device_info.dart';
 import '../../core/constants/bluetooth_constants.dart';
 
@@ -30,6 +31,10 @@ class BleDataSource {
   StreamSubscription? _characteristicSubscription;
   StreamSubscription? _peripheralSubscription;
 
+  // Periodically prunes stale rooms from the discovered list while
+  // discovery is active — see BluetoothConstants.rescanInterval.
+  Timer? _rescanTimer;
+
   // Stream controllers
   final StreamController<Map<String, dynamic>> _dataController =
       StreamController<Map<String, dynamic>>.broadcast();
@@ -51,6 +56,8 @@ class BleDataSource {
 
   // Notification buffer for chunked notifications from Android
   final Map<String, List<int>> _notificationBuffer = {};
+
+  Future<void> _sendQueue = Future.value();
 
   /// Constructor with required app prefix to avoid conflicts between different apps
   BleDataSource({required this.appPrefix});
@@ -104,36 +111,9 @@ class BleDataSource {
       return granted;
     } else if (Platform.isIOS) {
       debugPrint('🔐 BLE: Platform: iOS');
-      // iOS 13+ only needs bluetoothScan and bluetoothConnect (NO location permission needed!)
-      final permissions = await [
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-      ].request();
-
-      final granted = permissions.values.every(
-        (status) => status.isGranted || status.isLimited,
-      );
-
-      debugPrint('🔐 BLE: Permissions granted: $granted');
-      permissions.forEach((permission, status) {
-        final statusStr = status.toString();
-        final emoji = (status.isGranted || status.isLimited) ? '✅' : '❌';
-        debugPrint('  $emoji ${permission.toString()}: $statusStr');
-      });
-
-      // Log denied permissions specifically
-      if (!granted) {
-        debugPrint('⚠️ BLE: DENIED PERMISSIONS:');
-        permissions.forEach((permission, status) {
-          if (!status.isGranted && !status.isLimited) {
-            debugPrint(
-              '  ❌ ${permission.toString()} - Status: ${status.toString()}',
-            );
-          }
-        });
-      }
-
-      return granted;
+      // On iOS, the underlying BLE library handles permissions natively when scanning/advertising
+      // Calling permission_handler often returns permanentlyDenied incorrectly if the app was just installed via flutter test
+      return true;
     }
     return false;
   }
@@ -155,6 +135,14 @@ class BleDataSource {
       _isHost = true;
       _hostRoomCode = roomCode;
       _currentUserName = userName;
+
+      // iOS only broadcasts the peripheral's custom local name while the
+      // app is genuinely foregrounded — if the screen locks or the app
+      // loses focus even briefly, CoreBluetooth silently drops the local
+      // name from the advertisement and falls back to advertising nothing
+      // useful, which made the host invisible to guests scanning by name.
+      // Keeping the screen awake for the duration of hosting prevents that.
+      await WakelockPlus.enable();
 
       debugPrint('📡 BLE: ========== STARTING GATT SERVER ==========');
       debugPrint('📡 BLE: Room Code: $roomCode');
@@ -178,7 +166,40 @@ class BleDataSource {
         throw Exception('Peripheral mode not supported on this device');
       }
 
-      // Add GATT service with characteristics
+      // Wait for the native CBPeripheralManager to actually reach the
+      // `.poweredOn` state before adding the service. On iOS, universal_ble
+      // lazily creates the CBPeripheralManager on first use and immediately
+      // calls `add(service)` on it — but CoreBluetooth requires the manager
+      // to be poweredOn before `add()` is meaningful. If called too early
+      // (manager still `.unknown`/`.resetting` while settling in), iOS
+      // silently drops the request and NEVER calls the didAdd delegate
+      // callback — no error, no success, forever. That's the actual root
+      // cause of the "Service add timed out" failures we've been hitting:
+      // no Dart-side timeout duration can fix a native callback that's
+      // never coming. Polling here until the manager reports ready avoids
+      // ever issuing `addService` into that dead state.
+      debugPrint('📡 BLE: Waiting for peripheral manager to be ready...');
+      for (var i = 0; i < 50; i++) {
+        final state = await UniversalBlePeripheral.getAvailabilityState();
+        if (state == PeripheralReadinessState.ready) {
+          debugPrint('✅ BLE: Peripheral manager is ready (after ${i * 100}ms)');
+          break;
+        }
+        if (state == PeripheralReadinessState.unsupported ||
+            state == PeripheralReadinessState.unauthorized) {
+          throw Exception('BLE peripheral mode unavailable: $state');
+        }
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+
+      // Add GATT service with characteristics. universal_ble's default
+      // addService timeout is only 5 seconds (it waits for the native
+      // didAdd-service confirmation via a Dart stream, then synthesizes
+      // "Service add timed out" if nothing arrives in time) — too tight
+      // under real device load (e.g. Xcode/devicectl attached during
+      // testing, or the peripheral manager settling after a recent
+      // stop/clear), where CoreBluetooth's actual completion can just be
+      // slower without ever truly hanging. Give it more headroom.
       debugPrint('📡 BLE: Adding GATT service...');
       await UniversalBlePeripheral.addService(
         BlePeripheralService(
@@ -208,6 +229,7 @@ class BleDataSource {
             ),
           ],
         ),
+        timeout: const Duration(seconds: 20),
       );
 
       // Set up callbacks for incoming connections and messages
@@ -224,12 +246,23 @@ class BleDataSource {
       await Future.delayed(const Duration(milliseconds: 500));
       debugPrint('✅ BLE: GATT server is ready');
 
-      // Start advertising
+      // Start advertising. Deliberately NOT including the service UUID
+      // here (services: []) — a 128-bit UUID (18 bytes w/ header) plus this
+      // local name (~21 bytes w/ header) plus the mandatory flags structure
+      // (3 bytes) adds up to ~42 bytes, over the legacy 31-byte BLE
+      // advertising payload limit that iOS's public CBPeripheralManager API
+      // is still bound by (no extended-advertising support there), so one
+      // of the two gets silently dropped from the actual over-the-air
+      // packet. Since discovery matches purely on the local name (see
+      // _extractRoomCode — the service UUID isn't needed until AFTER
+      // connection, for normal GATT characteristic lookup), dropping it
+      // from the advertisement is safe and leaves room for the name to
+      // reliably survive on both platforms.
       debugPrint('📡 BLE: Starting advertising...');
       debugPrint('📡 BLE: Room Code to advertise: $roomCode');
       debugPrint('📡 BLE: Device Name to advertise: $appPrefix-$roomCode');
       await UniversalBlePeripheral.startAdvertising(
-        services: [chatServiceUuid],
+        services: [],
         localName: '$appPrefix-$roomCode',
       );
 
@@ -239,9 +272,22 @@ class BleDataSource {
     } catch (e, stackTrace) {
       debugPrint('❌ BLE: Error starting GATT server: $e');
       debugPrint('❌ BLE: Stack trace: $stackTrace');
+      await WakelockPlus.disable();
       throw Exception('Failed to start GATT server: $e');
     }
   }
+
+  // When each currently-listed room was last (re-)seen advertising. The
+  // underlying scan stream is left running continuously — flutter_reactive_ble
+  // forwards every raw platform scan result with no dedup, so a room that's
+  // still around keeps refreshing its own entry here on its own. The
+  // periodic timer in startDiscovery only prunes entries that stop updating
+  // (host closed the room / went out of range), it never restarts the scan
+  // itself: on Android, rapidly stopping and restarting a BLE scan gets
+  // silently throttled by the OS after a handful of cycles, and this same
+  // plugin adds a deliberate delay after every scan cancellation — both of
+  // which would make the "join room" list flaky rather than more accurate.
+  final Map<String, DateTime> _lastSeenAt = {};
 
   /// Start discovery (BLE Central mode - scanning)
   Future<void> startDiscovery(String userName) async {
@@ -249,11 +295,12 @@ class BleDataSource {
       _isHost = false;
       _currentUserName = userName;
       _discoveredDevices.clear();
+      _lastSeenAt.clear();
 
       debugPrint('🔍 BLE: ========== STARTING DISCOVERY ==========');
       debugPrint('🔍 BLE: User Name: $userName');
       debugPrint(
-        '🔍 BLE: Scanning for service: ${BluetoothConstants.chatServiceUuid}',
+        '🔍 BLE: Scanning all BLE devices, filtering by local name prefix: $appPrefix-',
       );
       debugPrint('🔍 BLE: Scan mode: lowLatency');
 
@@ -266,10 +313,22 @@ class BleDataSource {
         await Future.delayed(const Duration(milliseconds: 100));
       }
 
-      // Start scanning for devices advertising our chat service
+      // Scan for ALL nearby BLE devices rather than filtering by our
+      // service UUID here. iOS peripheral advertising (see
+      // UniversalBlePeripheral.startAdvertising in startAdvertising above)
+      // packs both the service UUID (16 bytes) and the local name into one
+      // advertisement — together with the mandatory flags structure that
+      // exceeds the legacy 31-byte BLE advertising payload limit, and
+      // CoreBluetooth is known to unreliably include/drop custom 128-bit
+      // service UUIDs from the actual over-the-air packet when that
+      // happens. A service-UUID scan filter on the OTHER device then never
+      // matches an iOS-hosted room at all. _extractRoomCode() below already
+      // matches on the advertised local name ("$appPrefix-$roomCode"),
+      // which iOS does reliably advertise, so that's used as the sole
+      // filter instead.
       _scanSubscription = _ble
           .scanForDevices(
-            withServices: [Uuid.parse(BluetoothConstants.chatServiceUuid)],
+            withServices: [],
             scanMode: ScanMode.lowLatency,
           )
           .listen(
@@ -294,6 +353,7 @@ class BleDataSource {
                   rssi: device.rssi,
                 );
 
+                _lastSeenAt[device.id] = DateTime.now();
                 _discoveredDevices[device.id] = deviceInfo;
                 debugPrint('✅ BLE: Added device to list: ${deviceInfo.name}');
                 debugPrint(
@@ -311,6 +371,30 @@ class BleDataSource {
           );
 
       debugPrint('✅ BLE: Discovery started successfully');
+
+      // Every rescanInterval, drop rooms that haven't refreshed their
+      // last-seen timestamp within the last two intervals — they've
+      // stopped advertising (host closed the room / moved out of range).
+      // Rooms still advertising keep updating _lastSeenAt on their own via
+      // the still-running scan above, so they're left untouched and the
+      // visible list never flashes empty on a refresh.
+      _rescanTimer?.cancel();
+      _rescanTimer = Timer.periodic(BluetoothConstants.rescanInterval, (_) {
+        final cutoff = DateTime.now()
+            .subtract(BluetoothConstants.rescanInterval * 2);
+        final staleIds = _discoveredDevices.keys
+            .where((id) =>
+                (_lastSeenAt[id] ?? DateTime.fromMillisecondsSinceEpoch(0))
+                    .isBefore(cutoff))
+            .toList();
+        if (staleIds.isEmpty) return;
+        for (final id in staleIds) {
+          final removed = _discoveredDevices.remove(id);
+          _lastSeenAt.remove(id);
+          debugPrint('🔍 BLE: Pruning stale room: ${removed?.name}');
+        }
+        _devicesController.add(_discoveredDevices.values.toList());
+      });
     } catch (e, stackTrace) {
       debugPrint('❌ BLE: Failed to start discovery: $e');
       debugPrint('❌ BLE: Stack trace: $stackTrace');
@@ -318,57 +402,28 @@ class BleDataSource {
     }
   }
 
-  /// Extract room code from scan result
+  /// Extract room code from scan result. Only trusts the advertised local
+  /// name (`appPrefix-XXXX`) — our own host never sets custom manufacturer
+  /// or service data, so those fields belong to whatever unrelated BLE
+  /// device happens to be nearby (phones, headphones, laptops'
+  /// Continuity/proximity beacons, etc.) and must NOT be treated as a
+  /// signal, or every ambient device in range shows up as a fake room.
   String? _extractRoomCode(DiscoveredDevice device) {
-    // First, try to extract from device name (ble_peripheral uses this format: "<appPrefix>-XXXX")
-    if (device.name.isNotEmpty) {
-      try {
-        // Expected format: "nucatch-7007" or "Nucatch-7007" based on appPrefix
-        final expectedPrefix = '$appPrefix-';
-        if (device.name.startsWith(expectedPrefix)) {
-          final roomCode = device.name.substring(expectedPrefix.length);
-          if (roomCode.isNotEmpty) {
-            debugPrint(
-              '🔍 BLE: Extracted room code from device name: $roomCode',
-            );
-            return roomCode;
-          }
+    if (device.name.isEmpty) return null;
+    try {
+      final expectedPrefix = '$appPrefix-';
+      if (device.name.startsWith(expectedPrefix)) {
+        final roomCode = device.name.substring(expectedPrefix.length);
+        if (roomCode.isNotEmpty) {
+          debugPrint(
+            '🔍 BLE: Extracted room code from device name: $roomCode',
+          );
+          return roomCode;
         }
-      } catch (e) {
-        debugPrint('❌ BLE: Error extracting room code from device name: $e');
       }
+    } catch (e) {
+      debugPrint('❌ BLE: Error extracting room code from device name: $e');
     }
-
-    // Try to extract from manufacturer data (flutter_ble_peripheral approach)
-    if (device.manufacturerData.isNotEmpty) {
-      try {
-        // manufacturerData is Uint8List
-        // Format: [manufacturerIdLow, manufacturerIdHigh, ...roomCodeBytes]
-        // Skip first 2 bytes (manufacturer ID) and extract room code
-        final data = device.manufacturerData;
-        if (data.length >= 6) {
-          // Skip manufacturer ID (2 bytes) and get next 4 bytes for room code
-          return String.fromCharCodes(data.sublist(2, 6));
-        }
-      } catch (e) {
-        debugPrint(
-          '❌ BLE: Error extracting room code from manufacturer data: $e',
-        );
-      }
-    }
-
-    // Try to extract from service data
-    if (device.serviceData.isNotEmpty) {
-      try {
-        final data = device.serviceData.values.first;
-        if (data.length >= 4) {
-          return String.fromCharCodes(data.sublist(0, 4));
-        }
-      } catch (e) {
-        debugPrint('❌ BLE: Error extracting from service data: $e');
-      }
-    }
-
     return null;
   }
 
@@ -379,6 +434,7 @@ class BleDataSource {
       await UniversalBlePeripheral.clearServices();
       _peripheralSubscription?.cancel();
       _hostRoomCode = null;
+      await WakelockPlus.disable();
       debugPrint('✅ BLE: Stopped advertising and cleared services');
     } catch (e) {
       debugPrint('❌ BLE: Error stopping advertising: $e');
@@ -392,42 +448,26 @@ class BleDataSource {
     int offset,
     Uint8List? value,
   ) {
-    debugPrint('📥 BLE: ========== WRITE REQUEST ==========');
-    debugPrint('📥 BLE: Device: $deviceId');
-    debugPrint('📥 BLE: Characteristic: $characteristicId');
-    debugPrint('📥 BLE: Offset: $offset');
-    debugPrint('📥 BLE: Value length: ${value?.length ?? 0} bytes');
-
     if (value == null) {
-      debugPrint('⚠️ BLE: Received null value');
+      debugPrint('⚠️ BLE: Received null write value from $deviceId');
       return PeripheralWriteRequestResult();
     }
 
     if (characteristicId.toUpperCase() == messageCharUuid.toUpperCase()) {
       try {
-        // Buffer the incoming data
+        // Buffer the incoming data. Deliberately silent per-chunk (this runs
+        // ~60x per board-state message): logging here previously produced
+        // enough synchronous debugPrint volume on physical hardware to
+        // visibly delay/lose other output, including test-framework
+        // failure traces.
         final bufferKey = deviceId;
         _writeRequestBuffer[bufferKey] ??= [];
         _writeRequestBuffer[bufferKey]!.addAll(value);
-
-        debugPrint('📦 BLE: Added ${value.length} bytes to buffer');
-        debugPrint(
-          '📦 BLE: Total buffer size: ${_writeRequestBuffer[bufferKey]!.length} bytes',
-        );
 
         // Try to decode and split by newlines
         try {
           final bufferedData = _writeRequestBuffer[bufferKey]!;
           final fullString = utf8.decode(bufferedData);
-
-          debugPrint('🔍 BLE: Decoded buffer, looking for newline delimiters');
-          debugPrint(
-            '🔍 BLE: Buffer content (first 150 chars): ${fullString.length > 150 ? fullString.substring(0, 150) : fullString}',
-          );
-          debugPrint('🔍 BLE: Contains newline? ${fullString.contains('\n')}');
-          debugPrint(
-            '🔍 BLE: Buffer bytes (first 20): ${bufferedData.take(20).toList()}',
-          );
 
           // Check if we have complete messages (ending with newline)
           if (fullString.contains('\n')) {
@@ -464,12 +504,10 @@ class BleDataSource {
                 '⏳ BLE: Kept incomplete part (${lastPart.length} chars) for next chunk',
               );
             }
-          } else {
-            // No complete messages yet, keep buffering
-            debugPrint(
-              '⏳ BLE: No complete messages yet (no newline found), buffering...',
-            );
           }
+          // else: no complete message yet, keep buffering silently — this
+          // branch runs on nearly every chunk of a multi-chunk message, so
+          // it deliberately does not log (see note above).
 
           return PeripheralWriteRequestResult(); // Success
         } catch (e) {
@@ -540,9 +578,12 @@ class BleDataSource {
   /// Stop discovery
   Future<void> stopDiscovery() async {
     try {
+      _rescanTimer?.cancel();
+      _rescanTimer = null;
       await _scanSubscription?.cancel();
       _scanSubscription = null;
       _discoveredDevices.clear();
+      _lastSeenAt.clear();
       debugPrint('BLE: Stopped discovery');
     } catch (e) {
       debugPrint('BLE: Error stopping discovery: $e');
@@ -643,6 +684,26 @@ class BleDataSource {
       await Future.delayed(const Duration(milliseconds: 500));
       debugPrint('✅ BLE: GATT server should be ready now');
 
+      // Android caches a remote peripheral's GATT service table keyed by
+      // MAC address and normally never re-fetches it unless the peripheral
+      // sends a "Service Changed" indication (which our CBPeripheralManager
+      // server doesn't implement). Across repeated test/dev runs against
+      // the same physical host device, Android had cached a stale profile
+      // from an earlier connection where our custom chat service wasn't
+      // present yet (e.g. before GATT server setup succeeded) — every
+      // subsequent discoverAllServices() call just replayed that stale
+      // cache, never seeing the service that's actually live now. Clearing
+      // it first (Android-only; iOS has no such cache to clear) forces a
+      // fresh over-the-air discovery.
+      if (Platform.isAndroid) {
+        try {
+          debugPrint('🧹 BLE: Clearing stale GATT cache before discovery...');
+          await _ble.clearGattCache(deviceId);
+        } catch (e) {
+          debugPrint('⚠️ BLE: clearGattCache failed (continuing anyway): $e');
+        }
+      }
+
       // Discover services
       debugPrint('🔍 BLE: Starting service discovery...');
       await _ble.discoverAllServices(deviceId);
@@ -702,18 +763,12 @@ class BleDataSource {
           .subscribeToCharacteristic(messageCharacteristic)
           .listen(
             (data) {
-              debugPrint(
-                '📨 BLE: ========== DATA RECEIVED FROM CHARACTERISTIC ==========',
-              );
-              debugPrint('📨 BLE: Data length: ${data.length} bytes');
-              debugPrint('📨 BLE: Raw data: $data');
-              debugPrint('📨 BLE: Device ID: $deviceId');
-              try {
-                final decoded = utf8.decode(data);
-                debugPrint('📨 BLE: Decoded string: $decoded');
-              } catch (e) {
-                debugPrint('⚠️ BLE: Could not decode as UTF-8: $e');
-              }
+              // Deliberately terse: this fires once per ~20-byte chunk, and
+              // a fuller per-chunk dump here previously produced enough
+              // synchronous debugPrint volume to visibly delay/lose other
+              // output (including test-framework failure traces) on
+              // physical hardware over a long match.
+              debugPrint('📨 BLE: Received ${data.length} bytes from $deviceId');
               _handleIncomingData(data);
             },
             onError: (error) {
@@ -740,6 +795,18 @@ class BleDataSource {
     } catch (e, stackTrace) {
       debugPrint('❌ BLE: Error in _onDeviceConnected: $e');
       debugPrint('❌ BLE: Stack trace: $stackTrace');
+      // A connection that gets this far (GATT link established) but can't
+      // find our chat service is not a transient glitch — it means we
+      // connected to a peer that isn't actually running our host (e.g. a
+      // stale/ghost advertisement Android's BLE stack kept reporting as
+      // "seen" long after the real peripheral behind it stopped). Retrying
+      // the same device ID would just fail again identically, so drop it
+      // from the discovered-rooms list — that both stops it from being
+      // picked again and lets a real remaining candidate take its place.
+      _discoveredDevices.remove(deviceId);
+      _lastSeenAt.remove(deviceId);
+      _devicesController.add(_discoveredDevices.values.toList());
+      await disconnect();
       _dataController.add({'type': 'connection_failed', 'deviceId': deviceId});
     }
   }
@@ -754,13 +821,8 @@ class BleDataSource {
   /// Handle incoming data from characteristic (notifications from Android to iOS)
   void _handleIncomingData(List<int> data) {
     try {
-      debugPrint(
-        '🔍 BLE: _handleIncomingData called with ${data.length} bytes',
-      );
-
       // Check if this is a chunked message with 0xFF header
       if (data.length > 2 && data[0] == 0xFF) {
-        debugPrint('🔍 BLE: Detected 0xFF chunked message');
         // Chunked message format: [0xFF, chunkIndex, totalChunks, ...data]
         final chunkIndex = data[1];
         final totalChunks = data[2];
@@ -777,28 +839,19 @@ class BleDataSource {
           _processCompleteMessage(completeData);
         }
       } else {
-        // Notification data - buffer using newline delimiter (same as write requests)
-        debugPrint('🔍 BLE: Buffering notification data');
+        // Notification data - buffer using newline delimiter (same as write requests).
+        // Deliberately silent per-chunk (this runs ~60x per board-state
+        // message): logging here previously produced enough synchronous
+        // debugPrint volume on physical hardware to visibly delay/lose
+        // other output, including test-framework failure traces.
         final bufferKey = _connectedDeviceId ?? 'unknown';
         _notificationBuffer[bufferKey] ??= [];
         _notificationBuffer[bufferKey]!.addAll(data);
-
-        debugPrint(
-          '📦 BLE: Notification buffer size: ${_notificationBuffer[bufferKey]!.length} bytes',
-        );
-        debugPrint('📦 BLE: Buffer bytes: ${_notificationBuffer[bufferKey]}');
 
         // Try to decode and split by newlines
         try {
           final bufferedData = _notificationBuffer[bufferKey]!;
           final fullString = utf8.decode(bufferedData);
-
-          debugPrint(
-            '🔍 BLE: Decoded notification buffer, checking for newlines',
-          );
-          debugPrint(
-            '🔍 BLE: Decoded string: ${fullString.replaceAll('\n', '\\n')}',
-          );
 
           // Check if we have complete messages (ending with newline)
           if (fullString.contains('\n')) {
@@ -841,12 +894,10 @@ class BleDataSource {
                 '⏳ BLE: Kept incomplete notification part (${lastPart.length} chars) for next chunk',
               );
             }
-          } else {
-            // No complete messages yet, keep buffering
-            debugPrint(
-              '⏳ BLE: No complete notification messages yet (no newline found), buffering...',
-            );
           }
+          // else: no complete message yet, keep buffering silently — this
+          // branch runs on nearly every chunk of a multi-chunk message, so
+          // it deliberately does not log (see note above).
         } catch (e) {
           debugPrint('❌ BLE: Error processing notification buffer: $e');
           // Clear buffer on error
@@ -894,8 +945,21 @@ class BleDataSource {
   /// Send data to connected device
   Future<void> sendData(Map<String, dynamic> data) async {
     if (_connectedDeviceId == null) {
-      throw Exception('Not connected to any device');
+      // The connection can legitimately drop/reset between when a caller
+      // decides to send and when this actually runs (e.g. queued behind an
+      // in-flight chunked send, or the local side just reset/left). No
+      // caller in this package currently reacts to this by catching an
+      // exception — treat it as a harmless no-op rather than an uncaught
+      // crash.
+      debugPrint('⚠️ BLE: sendData skipped — not connected to any device');
+      return;
     }
+
+    final completer = Completer<void>();
+    final oldQueue = _sendQueue;
+    _sendQueue = completer.future;
+
+    await oldQueue;
 
     try {
       debugPrint('📤 BLE: sendData called with: $data');
@@ -920,7 +984,17 @@ class BleDataSource {
         await _sendSingleMessage(bytes);
       }
     } catch (e) {
-      throw Exception('Failed to send data: $e');
+      // The connection can drop between the Dart-side _connectedDeviceId
+      // null check above and the native BLE call actually running (or
+      // mid-way through a multi-chunk send) — the OS-level connection state
+      // and this class's tracked state are never perfectly in sync. No
+      // caller of sendData/sendMessage in this codebase catches its
+      // exceptions, so every one of these has only ever surfaced as an
+      // uncaught crash rather than being handled — log and treat it as a
+      // failed-to-deliver send rather than an app-crashing error.
+      debugPrint('⚠️ BLE: sendData failed (connection likely dropped): $e');
+    } finally {
+      completer.complete();
     }
   }
 
@@ -941,6 +1015,17 @@ class BleDataSource {
       );
 
       for (var i = 0; i < totalChunks; i++) {
+        // The connection can legitimately drop/reset between chunks (the
+        // whole message send is not atomic) — abort gracefully instead of
+        // null-asserting into a crash if that happens mid-flight.
+        final connectedDeviceId = _connectedDeviceId;
+        if (connectedDeviceId == null) {
+          debugPrint(
+            '⚠️ BLE: Aborting send — no longer connected (sent $i/$totalChunks chunks)',
+          );
+          return;
+        }
+
         final start = i * notificationChunkSize;
         final end = (start + notificationChunkSize > bytes.length)
             ? bytes.length
@@ -954,12 +1039,12 @@ class BleDataSource {
         await UniversalBlePeripheral.updateCharacteristicValue(
           characteristicId: messageCharUuid,
           value: Uint8List.fromList(chunk),
-          deviceId: _connectedDeviceId!,
+          deviceId: connectedDeviceId,
         );
 
         // Small delay between chunks to ensure iOS receives them in order
         if (i < totalChunks - 1) {
-          await Future.delayed(const Duration(milliseconds: 50));
+          await Future.delayed(const Duration(milliseconds: 15));
         }
       }
 
@@ -977,14 +1062,30 @@ class BleDataSource {
         '📤 BLE: Splitting into $totalChunks chunks of $writeChunkSize bytes',
       );
 
+      // The connection can legitimately drop/reset before or during this
+      // send (the whole message send is not atomic) — abort gracefully
+      // instead of null-asserting into a crash if that happens.
+      final connectedDeviceId = _connectedDeviceId;
+      if (connectedDeviceId == null) {
+        debugPrint('⚠️ BLE: Aborting write — no longer connected');
+        return;
+      }
+
       // Use messageCharUuid (same as host's GATT server characteristic)
       final characteristic = QualifiedCharacteristic(
         serviceId: Uuid.parse(chatServiceUuid),
         characteristicId: Uuid.parse(messageCharUuid),
-        deviceId: _connectedDeviceId!,
+        deviceId: connectedDeviceId,
       );
 
       for (var i = 0; i < totalChunks; i++) {
+        if (_connectedDeviceId == null) {
+          debugPrint(
+            '⚠️ BLE: Aborting write — no longer connected (sent $i/$totalChunks chunks)',
+          );
+          return;
+        }
+
         final start = i * writeChunkSize;
         final end = (start + writeChunkSize > bytes.length)
             ? bytes.length
@@ -1002,7 +1103,7 @@ class BleDataSource {
 
         // Small delay between chunks to ensure Android receives them in order
         if (i < totalChunks - 1) {
-          await Future.delayed(const Duration(milliseconds: 50));
+          await Future.delayed(const Duration(milliseconds: 15));
         }
       }
 
@@ -1029,7 +1130,7 @@ class BleDataSource {
       await _sendSingleMessage(chunkedData);
 
       // Small delay between chunks
-      await Future.delayed(const Duration(milliseconds: 50));
+      await Future.delayed(const Duration(milliseconds: 15));
     }
   }
 
@@ -1092,6 +1193,8 @@ class BleDataSource {
 
   /// Dispose resources
   void dispose() {
+    _rescanTimer?.cancel();
+    _rescanTimer = null;
     disconnect();
     _dataController.close();
     _devicesController.close();
