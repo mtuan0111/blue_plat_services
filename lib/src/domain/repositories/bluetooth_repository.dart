@@ -15,6 +15,13 @@ abstract class BluetoothRepository {
   Future<void> disconnect();
   Future<void> sendData(Map<String, dynamic> data);
   Future<bool> requestPermissions();
+
+  /// Whether the last [requestPermissions] was refused in a way the system
+  /// won't ask about again, so only its settings can change it.
+  bool get permissionsPermanentlyDenied;
+
+  /// Opens this app's page in the system settings.
+  Future<bool> openPermissionSettings();
   Future<String> getDeviceName();
   String? get hostRoomCode;
 }

@@ -77,6 +77,15 @@ class BluetoothRepositoryImpl implements BluetoothRepository {
   }
 
   @override
+  bool get permissionsPermanentlyDenied =>
+      dataSource.permissionsPermanentlyDenied;
+
+  @override
+  Future<bool> openPermissionSettings() {
+    return dataSource.openPermissionSettings();
+  }
+
+  @override
   Future<String> getDeviceName() {
     return dataSource.getDeviceName();
   }

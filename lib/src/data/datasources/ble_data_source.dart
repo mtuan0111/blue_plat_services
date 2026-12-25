@@ -70,6 +70,14 @@ class BleDataSource {
       _connectionRequestController.stream;
   String? get hostRoomCode => _hostRoomCode;
 
+  bool _permissionsPermanentlyDenied = false;
+
+  /// Set by the last [requestPermissions]: Android only reports a permanent
+  /// refusal in answer to a request, not when the status is read later.
+  bool get permissionsPermanentlyDenied => _permissionsPermanentlyDenied;
+
+  Future<bool> openPermissionSettings() => openAppSettings();
+
   /// Request necessary Bluetooth permissions
   Future<bool> requestPermissions() async {
     debugPrint('🔐 BLE: Requesting Bluetooth permissions...');
@@ -88,6 +96,9 @@ class BleDataSource {
       final granted = permissions.values.every(
         (status) => status.isGranted || status.isLimited,
       );
+
+      _permissionsPermanentlyDenied =
+          permissions.values.any((status) => status.isPermanentlyDenied);
 
       debugPrint('🔐 BLE: Permissions granted: $granted');
       permissions.forEach((permission, status) {
